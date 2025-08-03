@@ -1,0 +1,131 @@
+import pandas as pd
+import numpy as np
+from statsmodels.tsa.holtwinters import ExponentialSmoothing, SimpleExpSmoothing
+from prophet import Prophet
+import io
+from datetime import datetime
+from google.colab import files
+
+def load_and_preprocess(uploaded_file):
+    file_name = list(uploaded_file.keys())[0]
+    content = uploaded_file[file_name]
+    df = pd.read_csv(io.BytesIO(content))
+    df['DATE'] = pd.to_datetime(df['DATE'], format='%d/%m/%Y', errors='coerce')
+    df = df.dropna(subset=['DATE']).sort_values(['SKU', 'DATE'])
+    df = df[df['DATE'] < pd.Timestamp.now()]
+    df['month_year'] = df['DATE'].dt.to_period('M')
+    return df
+
+def weighted_moving_average(series, window=6):
+    if len(series) == 0:
+        return 0
+    window = min(window, len(series))
+    weights = np.linspace(0.5, 1.5, window)
+    weights /= weights.sum()
+    values = np.array(series[-window:])
+    return int(round(np.sum(values * weights)))
+
+def ses_forecast(series, forecast_months):
+    try:
+        model = SimpleExpSmoothing(series).fit()
+        forecast = model.forecast(forecast_months)
+        return np.maximum(forecast, 0).round().astype(int)
+    except Exception as e:
+        print(f"SES error ({series.name}): {e}")
+        return None
+
+def holt_winters_forecast(series, forecast_months):
+    try:
+        model = ExponentialSmoothing(
+            series,
+            trend='add',
+            seasonal='add',
+            seasonal_periods=12,
+            damped_trend=True
+        ).fit(optimized=True)
+        forecast = model.forecast(forecast_months)
+        return np.maximum(forecast, 0).round().astype(int)
+    except Exception as e:
+        print(f"Holt-Winters error ({series.name}): {e}")
+        return None
+
+def prophet_forecast(history_df, forecast_months):
+    try:
+        prophet_df = pd.DataFrame({
+            'ds': history_df.index.to_timestamp(),
+            'y': history_df.values
+        })
+        model = Prophet(yearly_seasonality=True)
+        model.fit(prophet_df)
+        future = pd.date_range(start=prophet_df['ds'].max() + pd.Timedelta(days=1), periods=forecast_months, freq='MS')
+        future_df = pd.DataFrame({'ds': future})
+        forecast = model.predict(future_df)
+        return np.maximum(forecast['yhat'].values, 0).round().astype(int)
+    except Exception as e:
+        print(f"Prophet error: {e}")
+        return None
+
+def generate_forecasts(df, forecast_start='2025-05-01', forecast_end='2025-12-01'):
+    forecast_dates = pd.date_range(forecast_start, forecast_end, freq='MS')
+    forecast_months = len(forecast_dates)
+    results = []
+
+    unique_skus = df['SKU'].unique()
+    for i, sku in enumerate(unique_skus):
+        if (i+1) % 5 == 0:
+            print(f"Procesando SKU {i+1}/{len(unique_skus)}")
+
+        sku_data = df[df['SKU'] == sku]
+        monthly = sku_data.groupby('month_year')['QUANTITY'].sum()
+        data_points = len(monthly)
+        forecast = None
+        model_used = 'No disponible'
+
+        if data_points >= 24:
+            forecast = prophet_forecast(monthly, forecast_months)
+            model_used = "Prophet" if forecast is not None else "Prophet (Error)"
+        elif 12 <= data_points < 24:
+            forecast = ses_forecast(monthly, forecast_months)
+            model_used = "SES" if forecast is not None else "SES (Error)"
+        elif 3 <= data_points < 12:
+            base_value = weighted_moving_average(monthly)
+            forecast = np.full(forecast_months, base_value)
+            model_used = f'WMA ({min(6, data_points)} meses)'
+        else:
+            forecast = np.zeros(forecast_months)
+            model_used = "Insuficiente"
+
+        for date, value in zip(forecast_dates, forecast):
+            results.append({
+                'SKU': sku,
+                'Date': date.strftime('%Y-%m'),
+                'Year': date.year,
+                'Month': date.month,
+                'Forecast': int(value),
+                'Model': model_used,
+                'Historical_Data_Points': data_points
+            })
+
+    return pd.DataFrame(results)
+
+def main():
+    print("Por favor sube tu archivo CSV:")
+    uploaded = files.upload()
+    df = load_and_preprocess(uploaded)
+
+    forecast_start = '2025-05-01'
+    forecast_end = '2025-12-01'
+    forecasts = generate_forecasts(df, forecast_start, forecast_end)
+
+    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    output_file = f'SKU_Forecasts_{timestamp}.xlsx'
+    with pd.ExcelWriter(output_file) as writer:
+        forecasts.to_excel(writer, sheet_name='Pronosticos', index=False)
+        summary = forecasts[['SKU', 'Model']].drop_duplicates().groupby('Model').count()
+        summary.columns = ['Cantidad']
+        summary.to_excel(writer, sheet_name='Resumen Modelos')
+
+    print(f"\nPronósticos guardados como {output_file}. Iniciando descarga...")
+    files.download(output_file)
+
+main()
